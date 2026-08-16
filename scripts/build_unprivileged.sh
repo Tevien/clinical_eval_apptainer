@@ -54,16 +54,14 @@ fi
 shift
 case "$cmd" in
     score)
-        exec python /opt/shfm/shfm.py "$@" ;;
-    template)
-        exec python -c "import sys; sys.path.insert(0,'/opt/shfm'); import shfm; shfm.write_template(sys.argv[1])" "$@" ;;
+        exec python /opt/shfm/shfm.py score "$@" ;;
+    validate)
+        exec python /opt/shfm/shfm.py validate "$@" ;;
     evaluate)
         exec python /opt/shfm/evaluate.py "$@" ;;
-    extract-mimic)
-        exec python /opt/shfm/extract_mimic.py "$@" ;;
     *)
         echo "Unknown command: $cmd"
-        echo "Valid commands: template, score, evaluate, extract-mimic"
+        echo "Valid commands: validate, score, evaluate"
         exit 1 ;;
 esac
 EOF

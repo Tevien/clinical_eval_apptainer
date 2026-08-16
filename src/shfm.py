@@ -127,6 +127,33 @@ FIELD_DESCRIPTIONS = {
     "dev_biv_icd": "Has biventricular ICD / CRT-D (1/0)",
 }
 
+OUTCOME_FIELDS = {
+    "followup_days": "Days from baseline to death or last follow-up "
+                     "(only needed for the `evaluate` step)",
+    "died": "1 = died at `followup_days`, 0 = alive at last follow-up "
+            "(only needed for the `evaluate` step)",
+}
+
+# Plausibility windows used by `validate` to catch unit mix-ups. Values
+# outside these are only warned about, never rejected.
+PLAUSIBLE_RANGES = {
+    "age_years": (18, 110),
+    "nyha_class": (1, 4),
+    "lvef_percent": (5, 80),
+    "systolic_bp_mmhg": (60, 250),
+    "sodium_mmol_l": (110, 160),
+    "cholesterol_mg_dl": (50, 500),
+    "hemoglobin_g_dl": (4, 20),
+    "lymphocytes_percent": (1, 60),
+    "uric_acid_mg_dl": (1, 20),
+    "weight_kg": (30, 250),
+    "furosemide_mg_per_day": (0, 1000),
+    "torsemide_mg_per_day": (0, 400),
+    "bumetanide_mg_per_day": (0, 20),
+    "metolazone_mg_per_day": (0, 40),
+    "hctz_mg_per_day": (0, 200),
+}
+
 TRUE_STRINGS = {"1", "1.0", "y", "yes", "true", "t", "m", "male"}
 FALSE_STRINGS = {"0", "0.0", "n", "no", "false", "f", "female"}
 
@@ -352,44 +379,224 @@ def score_dataframe(df, strict=False, report=sys.stderr):
     return results, summary
 
 
-def write_template(path):
-    cols = ["patient_id"] + ALL_MODEL_FIELDS + ["followup_days", "died"]
-    example = {
-        "patient_id": "example_001",
-        "age_years": 68, "sex_male": 1, "nyha_class": 3, "lvef_percent": 25,
-        "ischemic_etiology": 1, "systolic_bp_mmhg": 105, "sodium_mmol_l": 136,
-        "cholesterol_mg_dl": 172, "hemoglobin_g_dl": 12.1,
-        "lymphocytes_percent": 18, "uric_acid_mg_dl": 8.2, "weight_kg": 82,
-        "furosemide_mg_per_day": 80, "torsemide_mg_per_day": 0,
-        "bumetanide_mg_per_day": 0, "metolazone_mg_per_day": 0,
-        "hctz_mg_per_day": 0, "med_acei": 1, "med_arb": 0,
-        "med_beta_blocker": 1, "med_statin": 1, "med_allopurinol": 0,
-        "med_k_sparing_diuretic": 1, "dev_icd": 0, "dev_biv_pacemaker": 0,
-        "dev_biv_icd": 0, "followup_days": 365, "died": 0,
-    }
-    pd.DataFrame([example], columns=cols).to_csv(path, index=False)
-    print(f"Wrote input template with one example row to: {path}")
-    print("Fill in one row per patient. Leave a cell empty if the value is")
-    print("unknown - the model will tell you what was missing.")
+def load_mapping(path):
+    """Read a column-mapping CSV: header `model_column,your_column`.
+
+    Returns {your_column: model_column} for pandas .rename(). Exits with a
+    clear message on malformed files or unknown model columns.
+    """
+    try:
+        m = pd.read_csv(path, dtype=str)
+    except Exception as exc:
+        sys.exit(f"Could not read mapping file '{path}': {exc}")
+    m.columns = [c.strip().lower() for c in m.columns]
+    if not {"model_column", "your_column"}.issubset(m.columns):
+        sys.exit(
+            f"Mapping file '{path}' must have two columns with the header "
+            "line: model_column,your_column"
+        )
+    known = set(ALL_MODEL_FIELDS) | set(OUTCOME_FIELDS) | {"patient_id"}
+    rename = {}
+    for _, row in m.iterrows():
+        model_col = str(row["model_column"]).strip()
+        your_col = str(row["your_column"]).strip()
+        if not model_col or not your_col or model_col.lower() == "nan":
+            continue
+        if model_col not in known:
+            sys.exit(
+                f"Mapping file: '{model_col}' is not a model column. "
+                f"Valid names: {', '.join(sorted(known))}"
+            )
+        if model_col in rename.values():
+            sys.exit(
+                f"Mapping file: model column '{model_col}' is mapped twice."
+            )
+        rename[your_col] = model_col
+    if not rename:
+        sys.exit(f"Mapping file '{path}' contains no usable rows.")
+    return rename
+
+
+def apply_mapping(df, rename, report=sys.stderr):
+    """Rename the user's columns to model names; warn about unmatched ones."""
+    absent = [src for src in rename if src not in df.columns]
+    if absent:
+        print(
+            "Warning: the mapping file mentions column(s) not present in "
+            "your data file: " + ", ".join(absent),
+            file=report,
+        )
+    return df.rename(
+        columns={src: dst for src, dst in rename.items() if src in df.columns}
+    )
+
+
+def validate_data(df, report=sys.stdout):
+    """Check a (already mapped) input table; return a shell exit code.
+
+    0 = every model input present and clean, 1 = usable but with gaps or
+    warnings, 2 = not usable.
+    """
+    n = len(df)
+    print("=" * 72, file=report)
+    print("SHFM input check", file=report)
+    print("=" * 72, file=report)
+    if n == 0:
+        print("The file contains no patient rows - nothing to score.",
+              file=report)
+        return 2
+
+    present = [c for c in ALL_MODEL_FIELDS if c in df.columns]
+    absent = [c for c in ALL_MODEL_FIELDS if c not in df.columns]
+    extra = [
+        c for c in df.columns
+        if c not in ALL_MODEL_FIELDS and c not in OUTCOME_FIELDS
+        and c != "patient_id"
+    ]
+
+    print(f"\nPatients (rows)          : {n}", file=report)
+    print(f"Model inputs found       : {len(present)}/{len(ALL_MODEL_FIELDS)} "
+          "columns", file=report)
+    if "patient_id" not in df.columns:
+        print("No `patient_id` column - rows will only be identifiable by "
+              "their position.", file=report)
+
+    if absent:
+        print(
+            f"\nMISSING columns - the model needs these {len(absent)} "
+            "inputs but your file has no column for them:",
+            file=report,
+        )
+        for c in absent:
+            print(f"  - {c:<26s} {FIELD_DESCRIPTIONS[c]}", file=report)
+        print(
+            "\n  If a column exists under a different name, add it to your "
+            "mapping file\n  (see examples/dummy_mapping.csv). If the data "
+            "was never collected, you can\n  still score: the gap will be "
+            "imputed and clearly flagged.",
+            file=report,
+        )
+
+    problems = False
+    gap_lines, parse_lines, range_lines = [], [], []
+    for c in present:
+        col = df[c]
+        blank = col.isna() | (col.astype(str).str.strip() == "")
+        if c in BINARY_FIELDS:
+            bad = ~blank & col.map(parse_binary).isna()
+        else:
+            bad = ~blank & pd.to_numeric(col, errors="coerce").isna()
+        if blank.any():
+            gap_lines.append(f"  - {c:<26s} {int(blank.sum())}/{n} empty")
+        if bad.any():
+            example = col[bad].iloc[0]
+            parse_lines.append(
+                f"  - {c:<26s} {int(bad.sum())}/{n} not understood "
+                f"(e.g. '{example}')"
+            )
+        if c in PLAUSIBLE_RANGES:
+            lo, hi = PLAUSIBLE_RANGES[c]
+            vals = pd.to_numeric(col, errors="coerce")
+            out = vals.notna() & ((vals < lo) | (vals > hi))
+            if out.any():
+                example = vals[out].iloc[0]
+                range_lines.append(
+                    f"  - {c:<26s} {int(out.sum())}/{n} outside {lo}-{hi} "
+                    f"(e.g. {example:g}) - check the units!"
+                )
+    if gap_lines:
+        print("\nEmpty cells (will be imputed and flagged when scoring):",
+              file=report)
+        print("\n".join(gap_lines), file=report)
+    if parse_lines:
+        problems = True
+        print("\nValues that could not be understood (treated as missing):",
+              file=report)
+        print("\n".join(parse_lines), file=report)
+    if range_lines:
+        problems = True
+        print("\nValues outside the plausible range (still used as-is - "
+              "please double-check):", file=report)
+        print("\n".join(range_lines), file=report)
+
+    if extra:
+        print(
+            f"\nIgnored columns (carried through to the output unchanged): "
+            + ", ".join(str(c) for c in extra),
+            file=report,
+        )
+
+    have_outcome = all(c in df.columns for c in OUTCOME_FIELDS)
+    print(
+        "\nOutcome columns for `evaluate` (followup_days, died): "
+        + ("found" if have_outcome else "not found - scoring works, but "
+           "`evaluate` will not"),
+        file=report,
+    )
+
+    print("", file=report)
+    if not present:
+        print("VERDICT: no model input columns were recognised - this file "
+              "cannot be scored.\nUse a mapping file to declare your column "
+              "names (see the README).", file=report)
+        code = 2
+    elif absent or gap_lines or problems:
+        print("VERDICT: this file CAN be scored. Missing or problem values "
+              "will be imputed\nand every affected patient will be flagged "
+              "in the output.", file=report)
+        code = 1
+    else:
+        print("VERDICT: this file is complete - every model input is "
+              "present and clean.", file=report)
+        code = 0
+    print("=" * 72, file=report)
+    return code
+
+
+def read_input(input_csv, mapping_path):
+    df = pd.read_csv(input_csv)
+    if mapping_path:
+        df = apply_mapping(df, load_mapping(mapping_path))
+    return df
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Score patients with the Seattle Heart Failure Model."
+        description="Seattle Heart Failure Model: check and score patient CSVs."
     )
-    ap.add_argument("input_csv", help="CSV with one row per patient")
-    ap.add_argument("output_csv", help="where to write the scored CSV")
-    ap.add_argument(
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    sc = sub.add_parser("score", help="score patients")
+    sc.add_argument("input_csv", help="CSV with one row per patient")
+    sc.add_argument("output_csv", help="where to write the scored CSV")
+    sc.add_argument(
+        "--mapping", default=None, metavar="MAP_CSV",
+        help="CSV declaring your column names (model_column,your_column)",
+    )
+    sc.add_argument(
         "--strict", action="store_true",
         help="do not impute: leave predictions blank for incomplete patients",
     )
-    ap.add_argument(
+    sc.add_argument(
         "--missing-report-csv", default=None,
         help="also write the per-field missing-data summary to this CSV",
     )
-    args = ap.parse_args(argv)
 
-    df = pd.read_csv(args.input_csv)
+    va = sub.add_parser(
+        "validate", help="check an input file without scoring it"
+    )
+    va.add_argument("input_csv", help="CSV with one row per patient")
+    va.add_argument(
+        "--mapping", default=None, metavar="MAP_CSV",
+        help="CSV declaring your column names (model_column,your_column)",
+    )
+
+    args = ap.parse_args(argv)
+    df = read_input(args.input_csv, args.mapping)
+
+    if args.command == "validate":
+        sys.exit(validate_data(df))
+
     if df.empty:
         sys.exit("Input file contains no patient rows.")
     results, summary = score_dataframe(df, strict=args.strict)

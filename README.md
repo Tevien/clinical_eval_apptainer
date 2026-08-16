@@ -8,7 +8,8 @@ model needs is packed into a single container file, `shfm.sif`, that runs with
 system available on most university and hospital computing clusters.
 
 You do **not** need to be a programmer to use it. If you can open a terminal
-and copy-paste commands, you can run this model.
+and copy-paste commands, you can run this model. You bring one thing: a CSV
+file (a spreadsheet export) with one row per patient.
 
 > ⚠️ **Research use only.** This implementation is for research and teaching.
 > It must not be used to make decisions about the care of real patients.
@@ -29,9 +30,9 @@ and copy-paste commands, you can run this model.
   the older `singularity` command instead, simply write `singularity` wherever
   this guide says `apptainer`.)
 
-* Your patient data in a spreadsheet saved as a **CSV file** — one row per
-  patient. Step 3 explains the columns, and the container can generate a
-  ready-made template for you.
+* Your patient data as a **CSV file**, one row per patient. Your columns can
+  be named anything — you will declare what they mean in a small mapping file
+  (Step 3).
 
 ## 2. Get the container
 
@@ -44,7 +45,7 @@ git clone https://github.com/<your-username>/shfm-apptainer.git
 cd shfm-apptainer
 ```
 
-Check the download worked — this should print roughly 100–200 MB, not a few KB:
+Check the download worked — this should print roughly 100 MB, not a few KB:
 
 ```bash
 ls -lh shfm.sif
@@ -57,21 +58,24 @@ No `git` on your machine? You can also download `shfm.sif` directly from the
 repository's **Releases** page or via the "Download" button on the file in the
 GitHub web interface.
 
-## 3. Prepare your input file
+## 3. Tell the model what your columns are called
 
-Ask the container to write a template:
+The model needs the inputs below. Your file almost certainly uses different
+column names — that is fine. Copy `examples/dummy_mapping.csv`, keep the
+first column exactly as it is, and put **your** column names in the second
+column (delete lines for data you don't have):
 
-```bash
-apptainer run shfm.sif template my_patients.csv
+```csv
+model_column,your_column
+age_years,Age
+sex_male,Sex
+systolic_bp_mmhg,SysBP
+...
 ```
 
-Open `my_patients.csv` in Excel/LibreOffice, look at the example row, then
-fill in **one row per patient** and save (keep CSV format). A filled-in
-example with five fictional patients (including some deliberately missing
-values) is provided in `examples/example_patients.csv` — try scoring it
-first to see what the output looks like. The columns are:
+The model inputs, with the units your data must be in:
 
-| Column | Meaning | Units / values |
+| `model_column` | Meaning | Units / values |
 |---|---|---|
 | `patient_id` | Any identifier you like | text |
 | `age_years` | Age | years |
@@ -89,39 +93,53 @@ first to see what the output looks like. The columns are:
 | `furosemide_mg_per_day` … `hctz_mg_per_day` | Total daily dose of each diuretic | mg/day (0 if not taking) |
 | `med_acei`, `med_arb`, `med_beta_blocker`, `med_statin`, `med_allopurinol`, `med_k_sparing_diuretic` | Is the patient on this drug class? | 1 = yes, 0 = no |
 | `dev_icd`, `dev_biv_pacemaker`, `dev_biv_icd` | Implanted device? | 1 = yes, 0 = no |
-| `followup_days`, `died` | *Optional* — only needed for Step 5 | days; 1 = died |
+| `followup_days`, `died` | *Optional* — only needed for Step 6 | days; 1 = died |
 
-**Don't have a value? Leave the cell empty.** The model will still run — and
-will tell you exactly what was missing (see Step 4).
+**Don't have a value? Leave the cell empty** (or omit the whole column). The
+model will still run — and will tell you exactly what was missing.
 
-## 4. Score your patients
+## 4. Check your file before scoring
 
 ```bash
-apptainer run shfm.sif score my_patients.csv my_results.csv
+apptainer run shfm.sif validate my_patients.csv --mapping my_mapping.csv
+```
+
+This scores nothing; it just inspects your file and reports, in plain
+language:
+
+* which model inputs it found, and which are **missing entirely**;
+* which cells are empty, and how each gap would be filled;
+* values it cannot understand (e.g. text where a number should be);
+* values outside a plausible clinical range — the classic sign of a **unit
+  mix-up** (e.g. sodium in mEq vs. mmol, cholesterol in mmol/L);
+* whether the outcome columns needed for Step 6 are present.
+
+It ends with a clear verdict: complete / scoreable-with-gaps / not usable.
+Iterate on your mapping file until the check looks right.
+
+## 5. Score your patients
+
+```bash
+apptainer run shfm.sif score my_patients.csv my_results.csv --mapping my_mapping.csv
 ```
 
 Two things happen:
 
-1. **A missing-data report is printed.** It lists every model input that was
-   absent — both columns missing from your file entirely and individual empty
-   cells — and states exactly what value was assumed instead (medications are
-   assumed "not taking"; lab values use the median of your own cohort). Each
-   affected patient is also flagged in the `missing_fields` column of the
-   results, so you know which predictions to treat with caution.
+1. **A missing-data report is printed** — every model input that was absent,
+   and exactly what was assumed instead (medications are assumed "not
+   taking"; lab values use the median of your own cohort). Each affected
+   patient is flagged in the `missing_fields` column of the results, so you
+   know which predictions to treat with caution.
 2. **`my_results.csv` is written**, with these new columns per patient:
    `shfm_score`, `survival_1yr`, `survival_2yr`, `survival_5yr`,
    `mean_life_expectancy_years`, `n_missing`, `missing_fields`.
 
 If you prefer that incomplete patients are *not* scored at all, add
-`--strict`:
+`--strict`.
 
-```bash
-apptainer run shfm.sif score my_patients.csv my_results.csv --strict
-```
+## 6. Evaluate the model on your data (optional)
 
-## 5. Evaluate the model on your data (optional)
-
-If you know what actually happened to your patients, fill the two outcome
+If you know what actually happened to your patients, map the two outcome
 columns — `followup_days` (days from baseline until death or last contact)
 and `died` (1/0) — and run:
 
@@ -136,35 +154,28 @@ This prints, in plain language:
 * **Calibration** — observed 1-year survival (Kaplan–Meier) next to the
   model's mean prediction, overall and by risk tertile.
 
-## 6. Worked example: the MIMIC-IV demo dataset
+## Try it first with the built-in dummy data
 
-The container can also build an input file straight from a
-[MIMIC-IV](https://physionet.org/content/mimic-iv-demo/2.2/) directory
-(the freely available 100-patient demo, or the full credentialed dataset):
+`examples/dummy_patients.csv` contains **10 entirely fictional patients**
+with hospital-style column names (`Age`, `SysBP`, `Hb`, …) and a few missing
+values — exactly the situation you will be in with real data.
+`examples/dummy_mapping.csv` is the mapping file that goes with it. Run the
+whole workflow in under a minute:
 
 ```bash
-# download the open demo dataset (~16 MB)
-wget -r -N -c -np https://physionet.org/files/mimic-iv-demo/2.2/
-
-apptainer run shfm.sif extract-mimic physionet.org/files/mimic-iv-demo/2.2 mimic_input.csv
-apptainer run shfm.sif score        mimic_input.csv mimic_scored.csv
-apptainer run shfm.sif evaluate     mimic_scored.csv
+apptainer run shfm.sif validate examples/dummy_patients.csv --mapping examples/dummy_mapping.csv
+apptainer run shfm.sif score    examples/dummy_patients.csv dummy_results.csv --mapping examples/dummy_mapping.csv
+apptainer run shfm.sif evaluate dummy_results.csv
 ```
 
-Result on the demo (24 heart-failure patients, 7 deaths within 1 year):
-C-index 0.56; observed 1-year survival 70.8% vs. 77.0% mean predicted. Note
-what the missing-data report shows: NYHA class, ejection fraction and device
-status are *not present anywhere* in MIMIC-IV's structured tables (they live
-in clinical notes), so all 24 predictions rely on population defaults for
-those inputs — a good illustration of why the report matters. With only 24
-patients, the evaluation numbers themselves carry wide uncertainty; the
-example demonstrates the workflow, not the model's true performance.
+Then open `dummy_results.csv` in a spreadsheet and look at the predicted
+survival and `missing_fields` columns.
 
-## 7. What is inside the container?
+## What is inside the container?
 
 * `src/shfm.py` — the SHFM equation exactly as published (all coefficients
-  are documented in the file header, with the derivation of each term);
-* `src/extract_mimic.py` — MIMIC-IV → model-input converter;
+  are documented in the file header), plus the input validation and
+  column-mapping logic;
 * `src/evaluate.py` — C-index and calibration;
 * Python 3.12 + pandas, and nothing else.
 
@@ -182,16 +193,22 @@ fully-unprivileged build script instead, which produces the same image:
 bash scripts/build_unprivileged.sh
 ```
 
+During development the implementation was additionally exercised on the
+open [MIMIC-IV demo dataset](https://doi.org/10.13026/dp1f-ex47) (24
+heart-failure patients); the extraction code for that experiment is
+preserved in this repository's git history.
+
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
 | `apptainer: command not found` | Ask IT to install Apptainer, or try `singularity` |
-| `apptainer build` refuses (no user namespaces) | `bash scripts/build_unprivileged.sh` (see Section 7) |
 | `shfm.sif` is only a few KB | `git lfs install && git lfs pull` |
 | "FATAL: could not open image" | The file is an LFS pointer — same fix as above |
+| "no model input columns were recognised" | Your mapping file's second column doesn't match your CSV header — compare them character by character |
 | My data is on a different disk | Add `--bind /path/to/data` after `apptainer run` |
-| Predictions look implausible | Read the missing-data report — key inputs were probably imputed; check units in the table above |
+| Predictions look implausible | Run `validate` — key inputs were probably imputed or a unit is off |
+| `apptainer build` refuses (no user namespaces) | `bash scripts/build_unprivileged.sh` |
 
 ## References
 
@@ -201,10 +218,8 @@ bash scripts/build_unprivileged.sh
 * Johnson A, Bulgarelli L, Pollard T, *et al.* MIMIC-IV Clinical Database
   Demo (version 2.2). *PhysioNet* 2023. doi:[10.13026/dp1f-ex47](https://doi.org/10.13026/dp1f-ex47)
 
-The MIMIC-IV demo data itself is **not** included in this repository —
-download it from PhysioNet with the command in Step 6.
-
 ## License
 
 Code and container: MIT License (see `LICENSE`). The SHFM equation is from
-the published literature cited above.
+the published literature cited above. All example data in `examples/` is
+fully synthetic — no real patient data anywhere in this repository.
