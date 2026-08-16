@@ -1,0 +1,13 @@
+# data files never belong in this repository (only code + the container image)
+*.csv
+!examples/*.csv
+physionet.org/
+mimic*/
+
+# python
+__pycache__/
+*.pyc
+
+# apptainer build leftovers
+*.sandbox/
+build-temp-*/

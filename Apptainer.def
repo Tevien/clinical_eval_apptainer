@@ -1,0 +1,55 @@
+Bootstrap: docker
+From: python:3.12-slim
+
+%labels
+    Author sean@senason.eu
+    Title Seattle Heart Failure Model (SHFM)
+    Reference Levy WC et al. Circulation 2006;113:1424-1433
+    Version 1.0.0
+
+%files
+    src/shfm.py /opt/shfm/shfm.py
+    src/extract_mimic.py /opt/shfm/extract_mimic.py
+    src/evaluate.py /opt/shfm/evaluate.py
+
+%post
+    pip install --no-cache-dir "pandas>=2.0"
+
+%help
+    Seattle Heart Failure Model container.
+
+    Usage:
+      apptainer run shfm.sif template <new_input.csv>
+          Write an empty input CSV template (with one example row).
+
+      apptainer run shfm.sif score <input.csv> <output.csv> [--strict]
+          Score patients. Reports any missing model inputs.
+
+      apptainer run shfm.sif evaluate <output.csv>
+          Compare predictions with observed outcomes
+          (needs 'followup_days' and 'died' columns).
+
+      apptainer run shfm.sif extract-mimic <mimic_dir> <input.csv>
+          Build an input CSV from a MIMIC-IV (demo) directory.
+
+%runscript
+    cmd="$1"
+    if [ -z "$cmd" ]; then
+        echo "No command given. Showing help:"
+        exec cat /.singularity.d/runscript.help 2>/dev/null || true
+    fi
+    shift
+    case "$cmd" in
+        score)
+            exec python /opt/shfm/shfm.py "$@" ;;
+        template)
+            exec python -c "import sys; sys.path.insert(0,'/opt/shfm'); import shfm; shfm.write_template(sys.argv[1])" "$@" ;;
+        evaluate)
+            exec python /opt/shfm/evaluate.py "$@" ;;
+        extract-mimic)
+            exec python /opt/shfm/extract_mimic.py "$@" ;;
+        *)
+            echo "Unknown command: $cmd"
+            echo "Valid commands: template, score, evaluate, extract-mimic"
+            exit 1 ;;
+    esac
