@@ -41,8 +41,8 @@ extension for large files). Clone with:
 
 ```bash
 git lfs install          # one-time setup on your machine
-git clone https://github.com/<your-username>/shfm-apptainer.git
-cd shfm-apptainer
+git clone https://github.com/Tevien/clinical_eval_apptainer.git
+cd clinical_eval_apptainer
 ```
 
 Check the download worked — this should print roughly 100 MB, not a few KB:
